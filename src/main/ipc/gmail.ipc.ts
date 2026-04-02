@@ -1,5 +1,8 @@
 import { ipcMain } from "electron";
 import { GmailClient } from "../services/gmail-client";
+import { OutlookClient } from "../services/outlook-client";
+import type { MailProvider, MailProviderType } from "../services/mail-provider";
+import { createMailProvider } from "../services/provider-factory";
 import { saveEmail, getEmailIds, getInboxEmails, getEmail, saveAccount, getAccounts } from "../db";
 import { getConfig } from "./settings.ipc";
 import type { IpcResponse, DashboardEmail } from "../../shared/types";
@@ -12,7 +15,7 @@ const isTestMode = process.env.EXO_TEST_MODE === "true";
 const isDemoMode = process.env.EXO_DEMO_MODE === "true";
 const useFakeData = isTestMode || isDemoMode;
 
-const gmailClients = new Map<string, GmailClient>();
+const mailClients = new Map<string, MailProvider>();
 
 function resolveTargetAccountId(accountId?: string): string {
   const trimmedAccountId = accountId?.trim();
@@ -34,15 +37,20 @@ function resolveTargetAccountId(accountId?: string): string {
   return fallbackId;
 }
 
-export async function getClient(accountId = "default"): Promise<GmailClient> {
-  const existing = gmailClients.get(accountId);
+export async function getClient(accountId = "default"): Promise<MailProvider> {
+  const existing = mailClients.get(accountId);
   if (existing) {
     return existing;
   }
 
-  const client = new GmailClient(accountId);
+  // Look up account's provider type from DB; default to gmail for backward compat
+  const accounts = getAccounts();
+  const account = accounts.find((a) => a.id === accountId);
+  const providerType = account?.provider || "gmail";
+
+  const client = createMailProvider(accountId, providerType);
   await client.connect();
-  gmailClients.set(accountId, client);
+  mailClients.set(accountId, client);
   return client;
 }
 
@@ -51,7 +59,12 @@ export function registerGmailIpc(): void {
   ipcMain.handle(
     "gmail:check-auth",
     async (): Promise<
-      IpcResponse<{ hasCredentials: boolean; hasTokens: boolean; hasAnthropicKey: boolean }>
+      IpcResponse<{
+        hasCredentials: boolean;
+        hasTokens: boolean;
+        hasAnthropicKey: boolean;
+        configuredProvider?: "gmail" | "outlook";
+      }>
     > => {
       // In demo/test mode, always return authenticated
       if (useFakeData) {
@@ -66,14 +79,40 @@ export function registerGmailIpc(): void {
       }
 
       try {
-        const client = new GmailClient();
-        const hasAnthropicKey = !!(process.env.ANTHROPIC_API_KEY || getConfig().anthropicApiKey);
+        // Check both Gmail and Outlook credentials
+        const gmailClient = new GmailClient();
+        const outlookClient = new OutlookClient();
+        // Check for either an explicit API key or Claude Code OAuth login
+        const { readClaudeOAuthToken } = await import("../services/anthropic-service");
+        const hasAnthropicKey = !!(
+          process.env.ANTHROPIC_API_KEY ||
+          getConfig().anthropicApiKey ||
+          readClaudeOAuthToken()
+        );
+
+        const gmailHasCredentials = gmailClient.hasCredentials();
+        const outlookHasCredentials = outlookClient.hasCredentials();
+        const hasCredentials = gmailHasCredentials || outlookHasCredentials;
+
+        // Check tokens - if any account exists with tokens, we consider authenticated
+        const gmailHasTokens = gmailClient.hasTokens();
+        const outlookHasTokens = outlookClient.hasTokens();
+        const hasTokens = gmailHasTokens || outlookHasTokens;
+
+        // Report which provider has credentials so the renderer can pre-select it
+        const configuredProvider: "gmail" | "outlook" | undefined = outlookHasCredentials
+          ? "outlook"
+          : gmailHasCredentials
+            ? "gmail"
+            : undefined;
+
         return {
           success: true,
           data: {
-            hasCredentials: client.hasCredentials(),
-            hasTokens: client.hasTokens(),
+            hasCredentials,
+            hasTokens,
             hasAnthropicKey,
+            configuredProvider,
           },
         };
       } catch (error) {
@@ -90,14 +129,20 @@ export function registerGmailIpc(): void {
     "gmail:save-credentials",
     async (
       _,
-      { clientId, clientSecret }: { clientId: string; clientSecret: string },
+      {
+        clientId,
+        clientSecret,
+        providerType,
+      }: { clientId: string; clientSecret: string; providerType?: MailProviderType },
     ): Promise<IpcResponse<void>> => {
       if (useFakeData) {
         return { success: true, data: undefined };
       }
 
       try {
-        const client = new GmailClient();
+        // Default to gmail for backward compatibility
+        const resolvedProvider: MailProviderType = providerType || "gmail";
+        const client = createMailProvider("default", resolvedProvider);
         await client.saveCredentials(clientId, clientSecret);
         return { success: true, data: undefined };
       } catch (error) {
@@ -110,41 +155,63 @@ export function registerGmailIpc(): void {
   );
 
   // Start OAuth flow
-  ipcMain.handle("gmail:start-oauth", async (): Promise<IpcResponse<void>> => {
-    if (useFakeData) {
-      return { success: true, data: undefined };
-    }
-
-    try {
-      // Reset clients to force re-auth
-      gmailClients.clear();
-      const client = await getClient("default");
-
-      // Get the user's profile to save the account
-      const profile = await client.getProfile();
-      const accountId = client.getAccountId();
-
-      // Save the account to the database if not already saved
-      const existingAccounts = getAccounts();
-      const alreadyExists = existingAccounts.some(
-        (a) => a.id === accountId || a.email === profile.emailAddress,
-      );
-
-      if (!alreadyExists) {
-        const displayName = await client.fetchDisplayName();
-        const isPrimary = existingAccounts.length === 0;
-        saveAccount(accountId, profile.emailAddress, displayName ?? undefined, isPrimary);
-        log.info(`[OAuth] Saved new account: ${profile.emailAddress} (${accountId})`);
+  ipcMain.handle(
+    "gmail:start-oauth",
+    async (
+      _,
+      { providerType }: { providerType?: MailProviderType },
+    ): Promise<IpcResponse<void>> => {
+      if (useFakeData) {
+        return { success: true, data: undefined };
       }
 
-      return { success: true, data: undefined };
-    } catch (error) {
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : "Unknown error",
-      };
-    }
-  });
+      try {
+        // Reset clients to force re-auth
+        mailClients.clear();
+
+        // Use provided provider type or default to gmail for backward compatibility
+        const resolvedProvider: MailProviderType = providerType || "gmail";
+        const client = createMailProvider("default", resolvedProvider);
+        await client.connect();
+
+        // Store client for reuse
+        mailClients.set("default", client);
+
+        // Get the user's profile to save the account
+        const profile = await client.getProfile();
+        const accountId = client.getAccountId();
+
+        // Save the account to the database if not already saved
+        const existingAccounts = getAccounts();
+        const alreadyExists = existingAccounts.some(
+          (a) => a.id === accountId || a.email === profile.emailAddress,
+        );
+
+        if (!alreadyExists) {
+          const displayName = await client.fetchDisplayName();
+          const isPrimary = existingAccounts.length === 0;
+          // Save account with the correct provider type
+          saveAccount(
+            accountId,
+            profile.emailAddress,
+            displayName ?? undefined,
+            isPrimary,
+            resolvedProvider,
+          );
+          log.info(
+            `[OAuth] Saved new account: ${profile.emailAddress} (${accountId}, provider: ${resolvedProvider})`,
+          );
+        }
+
+        return { success: true, data: undefined };
+      } catch (error) {
+        return {
+          success: false,
+          error: error instanceof Error ? error.message : "Unknown error",
+        };
+      }
+    },
+  );
 
   // Fetch emails (all inbox or demo data)
   ipcMain.handle(

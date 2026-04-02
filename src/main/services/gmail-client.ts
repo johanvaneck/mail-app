@@ -17,6 +17,7 @@ import type {
   ComposeMessageOptions,
   AttachmentMeta,
 } from "../../shared/types";
+import type { MailProvider, SyncChanges } from "./mail-provider";
 import { getAccounts } from "../db";
 import { getDataDir } from "../data-dir";
 import { extractEmail } from "../utils/address-formatting";
@@ -134,11 +135,12 @@ export function isAuthError(error: unknown): boolean {
   return false;
 }
 
-export class GmailClient {
+export class GmailClient implements MailProvider {
+  readonly providerType = "gmail" as const;
   private oauth2Client: OAuth2Client | null = null;
   private gmail: ReturnType<typeof google.gmail> | null = null;
   private lastHistoryId: string | null = null;
-  private accountId: string; // For multi-account support
+  readonly accountId: string; // For multi-account support
   private cachedAccountInfo: { email: string; displayName: string | null } | null | undefined =
     undefined;
   private pendingOAuthServer: Server | null = null;
@@ -297,6 +299,9 @@ export class GmailClient {
   }
 
   private async doOAuthFlow(): Promise<{ access_token: string; refresh_token: string }> {
+    // Clean up any leftover server from a previous attempt
+    this.abortOAuth();
+
     const oauth2Client = this.oauth2Client!;
 
     const authUrl = oauth2Client.generateAuthUrl({
@@ -334,7 +339,7 @@ export class GmailClient {
             <html>
               <body style="font-family: system-ui; display: flex; justify-content: center; align-items: center; height: 100vh; margin: 0;">
                 <div style="text-align: center;">
-                  <h1>✓ Exo Connected</h1>
+                  <h1>Exo Connected</h1>
                   <p>You can close this tab and return to the application.</p>
                 </div>
               </body>
@@ -354,9 +359,26 @@ export class GmailClient {
         }
       });
 
+      // Handle listen errors (e.g. port already in use from a stale process)
+      server.on("error", (err: NodeJS.ErrnoException) => {
+        cleanup();
+        if (err.code === "EADDRINUSE") {
+          reject(
+            new Error(
+              "OAuth callback port 3847 is already in use. " +
+                "Please close any other Exo instances and try again.",
+            ),
+          );
+        } else {
+          reject(new Error(`OAuth server error: ${err.message}`));
+        }
+      });
+
       // Store references so abortOAuth() can cancel this flow
       this.pendingOAuthServer = server;
       this.pendingOAuthReject = (reason: Error) => {
+        server.closeAllConnections();
+        server.close();
         cleanup();
         reject(reason);
       };
@@ -1604,13 +1626,7 @@ export class GmailClient {
   }
 
   // Get changes since last sync using History API (efficient incremental sync)
-  async getHistoryChanges(startHistoryId: string): Promise<{
-    newMessageIds: string[];
-    deletedMessageIds: string[];
-    readMessageIds: string[];
-    unreadMessageIds: string[];
-    historyId: string;
-  }> {
+  async getHistoryChanges(startHistoryId: string): Promise<SyncChanges> {
     const gmail = this.gmail!;
 
     const newMessageIds: string[] = [];
@@ -1706,7 +1722,7 @@ export class GmailClient {
         deletedMessageIds: [...deletedSet],
         readMessageIds: [...new Set(readMessageIds)].filter(filterHandled),
         unreadMessageIds: [...new Set(unreadMessageIds)].filter(filterHandled),
-        historyId: latestHistoryId,
+        cursor: latestHistoryId,
       };
     } catch (error: unknown) {
       // History ID might be too old (404 error) - need full resync
